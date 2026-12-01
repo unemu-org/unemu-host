@@ -30,5 +30,7 @@ pub mod pointer;
 pub mod screen;
 pub mod session;
 pub mod system_keys;
+pub mod threaded;
 
 pub use session::{Picture, Session};
+pub use threaded::ThreadedSession;

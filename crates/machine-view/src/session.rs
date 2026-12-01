@@ -123,6 +123,8 @@ pub struct Session<M: Machine + ?Sized = dyn Machine> {
     /// open: a floppy can still go in, and [`Session::reset_halted`] runs
     /// POST again on the same session.
     pub halted: bool,
+    // The threaded owner must not retry a finish that failed or unwound inside advance.
+    pub(crate) finish_started: bool,
     /// The shell reported a host error for this session: it takes no more
     /// input, but Stop still finishes the media of a halted one.
     pub host_failed: bool,
@@ -216,6 +218,7 @@ impl<M: Machine + ?Sized> Session<M> {
             window: None,
             running: status == Status::Ready,
             halted: status == Status::Halted,
+            finish_started: false,
             host_failed: false,
             mouse: PointerCapture::new(pointer),
             aim: Aiming::new(aimed),
@@ -450,6 +453,7 @@ impl<M: Machine + ?Sized> Session<M> {
 
     /// End the machine's session cleanly, writing its warnings once.
     pub fn finish(&mut self, warnings: &mut impl io::Write) -> Result<(), Box<dyn Error>> {
+        self.finish_started = true;
         self.running = false;
         self.halted = false;
         if self.machine.status() == Status::Finished {
