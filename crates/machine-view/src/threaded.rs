@@ -652,6 +652,7 @@ impl<C: Clock> Driver<C> {
         };
         // Move only shared handles while publishing; pixel copies happen above.
         let frames = std::mem::take(&mut session.timeline.frames);
+        let skipped = std::mem::take(&mut session.timeline.skipped);
         let generation = session.timeline.generation;
         let immediate = session.timeline.immediate.take();
         let activity = session.take_slot_activity();
@@ -663,9 +664,10 @@ impl<C: Clock> Driver<C> {
             slot.timeline.generation = generation;
         }
         if let Some(immediate) = immediate {
-            slot.timeline.frames.clear();
+            slot.timeline.discard_frames();
             slot.timeline.immediate = Some(immediate);
         }
+        slot.timeline.skipped = slot.timeline.skipped.saturating_add(skipped);
         for frame in frames {
             slot.timeline.push(frame);
         }

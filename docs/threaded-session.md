@@ -105,13 +105,21 @@ latest-picture API for hosts that present each advance immediately:
 
 For even presentation, ignore that legacy `picture` field and instead call
 `take_picture_at(now)` at each display refresh, with `now` obtained from
-`threaded.elapsed()`. It returns `Some(Presentation { picture, next_due })`.
+`threaded.elapsed()`. It returns `Some(Presentation { picture, next_due, .. })`.
 Apply the picture operation above. `next_due` is the elapsed host time at
 which the next queued picture becomes eligible, or `None` if no future
 picture is queued. A busy publication slot returns `None` immediately:
 keep the texture and retry on the next host event or display refresh. Taking
 status updates never consumes the timeline, and selecting a timeline picture
 never consumes status or diagnostics.
+
+For timing diagnostics, `Presentation::virtual_time` and `present_at` identify
+the selected queued picture's guest virtual time and scheduled elapsed host
+time, even when selected late. Both are `None` for `Keep`, immediate Replace/Clear
+operations and latest-picture fallbacks. `skipped` counts queued frames removed
+without being returned since the previous take, including overflow, passing
+over older due frames and timeline invalidation. Every take resets the count,
+including `Keep`; the count saturates at `u32::MAX`.
 
 With the timeline enabled, machines listing `features.frame_stops` run with
 `stop_on_frame` at paced speeds. At every

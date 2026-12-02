@@ -439,7 +439,7 @@ impl<M: Machine + ?Sized> Session<M> {
                         .presentation_time(self.machine.now().0)
                         .map(|instant| instant.saturating_add(PRESENTATION_LATENCY));
                     if instant.is_none() {
-                        self.timeline.frames.clear();
+                        self.timeline.discard_frames();
                     }
                     self.queue_picture(instant);
                     self.capture_audio(warnings)?;

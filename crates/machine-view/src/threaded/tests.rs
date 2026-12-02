@@ -1257,12 +1257,18 @@ fn frame_timeline_window_selects_due_pictures_and_shares_legacy_pixels() {
         .unwrap();
     assert_eq!(pending.picture, PictureUpdate::Keep);
     assert_eq!(pending.next_due, Some(Duration::from_millis(50)));
+    assert_eq!(pending.virtual_time, None);
+    assert_eq!(pending.present_at, None);
+    assert_eq!(pending.skipped, 0);
     let first = harness
         .session
         .take_picture_at(Duration::from_millis(50))
         .unwrap();
     assert_eq!(first.picture.replacement().serial, 2);
     assert_eq!(first.next_due, Some(Duration::from_millis(60)));
+    assert_eq!(first.virtual_time, Some(Ticks(10_000)));
+    assert_eq!(first.present_at, Some(Duration::from_millis(50)));
+    assert_eq!(first.skipped, 0);
     let newest = harness
         .session
         .take_picture_at(Duration::from_millis(80))
@@ -1271,6 +1277,9 @@ fn frame_timeline_window_selects_due_pictures_and_shares_legacy_pixels() {
     assert_eq!(newest_picture.serial, 5);
     assert!(Arc::ptr_eq(&legacy.pixels, &newest_picture.pixels));
     assert_eq!(newest.next_due, None);
+    assert_eq!(newest.virtual_time, Some(Ticks(40_000)));
+    assert_eq!(newest.present_at, Some(Duration::from_millis(80)));
+    assert_eq!(newest.skipped, 2);
     assert_eq!(
         harness
             .session
@@ -1294,6 +1303,41 @@ fn frame_timeline_late_publication_is_due_immediately() {
         .unwrap();
     assert_eq!(late.picture.replacement().serial, 3);
     assert_eq!(late.next_due, None);
+    assert_eq!(late.virtual_time, Some(Ticks(20_000)));
+    assert_eq!(late.present_at, Some(Duration::from_millis(60)));
+    assert_eq!(late.skipped, 1);
+}
+
+#[test]
+fn frame_timeline_skip_counts_survive_publication_and_status_takes() {
+    let harness = Harness::script("unemu-test-core 1\nclock 1000000\nframe 100\nframe-stops\n");
+    harness.advance(20);
+    harness.advance(40);
+    let selected = harness.session.take_picture_at(Duration::MAX).unwrap();
+    assert_eq!(selected.virtual_time, Some(Ticks(40_000)));
+    assert_eq!(selected.present_at, Some(Duration::from_millis(80)));
+    assert_eq!(selected.picture.replacement().serial, 401);
+    assert_eq!(selected.skipped, 399);
+    assert_eq!(
+        harness
+            .session
+            .take_picture_at(Duration::MAX)
+            .unwrap()
+            .skipped,
+        0
+    );
+}
+
+#[test]
+fn frame_timeline_latest_picture_fallback_has_no_timing() {
+    let harness = Harness::script("unemu-test-core 1\nclock 1000000\nframe 10000\n");
+    harness.advance(20);
+    let selected = harness.session.take_picture_at(Duration::MAX).unwrap();
+    assert_eq!(selected.picture.replacement().serial, 3);
+    assert_eq!(selected.virtual_time, None);
+    assert_eq!(selected.present_at, None);
+    assert_eq!(selected.next_due, None);
+    assert_eq!(selected.skipped, 0);
 }
 
 #[test]
@@ -1308,6 +1352,7 @@ fn frame_timeline_pause_occlusion_speed_load_and_reset_invalidate_publication() 
         .unwrap();
     assert_eq!(paused.picture, PictureUpdate::Keep);
     assert_eq!(paused.next_due, None);
+    assert_eq!(paused.skipped, 2);
     harness.command(SessionCommand::Occluded(true));
     harness.command(SessionCommand::Paused(false));
     assert_eq!(harness.snapshot().ticks, Ticks(20_000));
@@ -1320,6 +1365,9 @@ fn frame_timeline_pause_occlusion_speed_load_and_reset_invalidate_publication() 
         .unwrap();
     assert!(matches!(fast.picture, PictureUpdate::Replace(_)));
     assert_eq!(fast.next_due, None);
+    assert_eq!(fast.virtual_time, None);
+    assert_eq!(fast.present_at, None);
+    assert_eq!(fast.skipped, 2);
     harness.command(SessionCommand::Speed(Speed::Normal));
     harness
         .request(|reply| SessionCommand::LoadState(saved, reply))
@@ -1423,6 +1471,8 @@ fn batched_load_then_invalidate(clear: bool, one_batch: bool) {
         assert_eq!(selected.picture.replacement().pixels, original.pixels);
     }
     assert_eq!(selected.next_due, None);
+    assert_eq!(selected.virtual_time, None);
+    assert_eq!(selected.present_at, None);
     harness.finish().result.unwrap();
 }
 

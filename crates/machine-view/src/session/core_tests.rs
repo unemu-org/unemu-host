@@ -806,7 +806,14 @@ fn fix_round_synchronous_latest_picture_needs_no_shared_pixel_copy() {
             session.shared_picture_copies, 0,
             "Session::picture needs no Arc buffer"
         );
-        session.take_picture_at(ms(100));
+        let selected = session.take_picture_at(ms(100));
+        assert!(matches!(
+            selected.picture,
+            crate::threaded::PictureUpdate::Replace(_)
+        ));
+        assert_eq!(selected.virtual_time, None);
+        assert_eq!(selected.present_at, None);
+        assert_eq!(selected.skipped, 0);
         assert_eq!(
             session.shared_picture_copies, 1,
             "first timeline take opts into shared publication lazily"
