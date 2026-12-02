@@ -6,8 +6,12 @@
 //! the machine describes. The machine advances only inside
 //! [`Machine::run`], in chunks of at most a millisecond of guest time, so the
 //! host can end a slice between chunks. Input enters only at run boundaries;
-//! the picture is the completed boundary's. Audio is drained at each run
-//! boundary into a bounded playback ring and never paces execution.
+//! timeline-enabled frame-stop machines retain completed retraces for
+//! presentation delayed by [`PRESENTATION_LATENCY`]. Other users retain the
+//! latest picture per advance without shared pixel copies. [`Session::picture`] always gives
+//! the latest picture; [`Session::take_picture_at`] selects by presentation time.
+//! Audio is drained at each run boundary into a bounded playback ring and
+//! never paces execution.
 //!
 //! Host keys: Command+Shift+M on macOS (Ctrl+Alt+M elsewhere) toggles mute
 //! while a host audio device is active. Command+F on macOS (Ctrl+Alt+F
@@ -47,6 +51,8 @@ use crate::{
     pacing::{Pacing, Speed},
     pads::PadBindings,
     pointer::{Aiming, PointerCapture},
+    presentation::{Presentation, QueuedPicture, Timeline, PRESENTATION_LATENCY},
+    threaded::PublishedPicture,
 };
 use std::{
     error::Error,
@@ -65,7 +71,7 @@ use winit::{
 };
 
 /// One picture of the machine's display, copied out of the machine at the
-/// end of an advance for the window's texture.
+/// end of an advance or at a frame stop for the window's texture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
     pub width: u32,
@@ -103,6 +109,10 @@ pub struct Session<M: Machine + ?Sized = dyn Machine> {
     /// until the application sets its own with [`Session::set_pad_bindings`].
     pad_bindings: PadBindings,
     picture: Option<Picture>,
+    shared_picture: Option<PublishedPicture>,
+    frame_stops: bool,
+    timeline_enabled: bool,
+    pub(crate) timeline: Timeline,
     pub audio: HostAudio,
     audio_frames: Vec<[i16; 2]>,
     mute_key_held: bool,
@@ -144,6 +154,9 @@ pub struct Session<M: Machine + ?Sized = dyn Machine> {
     /// How often an advance copied a new picture out of the machine.
     #[cfg(any(test, feature = "test-support"))]
     pub picture_copies: u64,
+    /// Pixel buffers allocated for shared publication, excluding handle clones.
+    #[cfg(any(test, feature = "test-support"))]
+    pub shared_picture_copies: u64,
 }
 
 impl<M: Machine + ?Sized> Session<M> {
@@ -192,6 +205,7 @@ impl<M: Machine + ?Sized> Session<M> {
             .take(2)
             .collect();
         let pacing = Pacing::new(description.clock);
+        let frame_stops = description.features.frame_stops;
         let audio = description
             .audio
             .map_or_else(HostAudio::new, |sound| HostAudio::for_source(sound.rate));
@@ -204,6 +218,10 @@ impl<M: Machine + ?Sized> Session<M> {
             pad_keys: Vec::new(),
             pad_bindings: PadBindings::defaults(),
             picture: None,
+            shared_picture: None,
+            frame_stops,
+            timeline_enabled: false,
+            timeline: Timeline::default(),
             audio,
             audio_frames: Vec::new(),
             mute_key_held: false,
@@ -231,6 +249,8 @@ impl<M: Machine + ?Sized> Session<M> {
             full_slices: false,
             #[cfg(any(test, feature = "test-support"))]
             picture_copies: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            shared_picture_copies: 0,
         })
     }
 
@@ -258,6 +278,79 @@ impl<M: Machine + ?Sized> Session<M> {
     /// The picture of the latest advance.
     pub fn picture(&self) -> Option<&Picture> {
         self.picture.as_ref()
+    }
+
+    /// Completed frame boundaries still waiting for presentation, oldest first.
+    /// At most eight are retained; dense intervals may be thinned.
+    pub fn queued_pictures(&self) -> impl ExactSizeIterator<Item = &QueuedPicture> {
+        self.timeline.frames.iter()
+    }
+
+    /// Select the newest completed picture due at elapsed host time `now`.
+    /// Retain the current texture on `Keep` and retry at `next_due` or the next
+    /// display refresh. The first call enables capture on subsequent advances
+    /// and shares the current picture immediately. This never runs the machine.
+    /// Unlimited speed and cores without frame stops publish immediately.
+    /// See [`crate::presentation`].
+    pub fn take_picture_at(&mut self, now: Duration) -> Presentation {
+        if !self.timeline_enabled {
+            self.enable_frame_timeline();
+            if self.picture.is_none() {
+                self.timeline.immediate = Some(crate::threaded::PictureUpdate::Clear);
+            }
+            self.queue_picture(None);
+        }
+        self.timeline.take_at(now)
+    }
+
+    /// Capture paced frame boundaries on subsequent advances. ThreadedSession
+    /// enables this automatically. Synchronous latest-picture users can leave
+    /// it disabled to avoid intermediate capture and shared pixel copies.
+    pub fn enable_frame_timeline(&mut self) {
+        self.timeline_enabled = true;
+    }
+
+    pub(crate) fn shared_picture(&mut self) -> Option<PublishedPicture> {
+        let source = self.picture.as_ref()?;
+        let pixels = match &self.shared_picture {
+            Some(previous)
+                if previous.serial == source.serial
+                    && previous.width == source.width
+                    && previous.height == source.height =>
+            {
+                previous.pixels.clone()
+            }
+            _ => {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.shared_picture_copies += 1;
+                }
+                Arc::from(source.pixels.as_slice())
+            }
+        };
+        let picture = PublishedPicture {
+            width: source.width,
+            height: source.height,
+            pixels,
+            aspect: source.aspect,
+            serial: source.serial,
+            visible: source.visible,
+        };
+        self.shared_picture = Some(picture.clone());
+        Some(picture)
+    }
+
+    fn queue_picture(&mut self, present_at: Option<Duration>) {
+        if !self.timeline_enabled {
+            return;
+        }
+        if let Some(picture) = self.shared_picture() {
+            self.timeline.push(QueuedPicture {
+                virtual_time: self.machine.now(),
+                present_at,
+                picture,
+            });
+        }
     }
 
     pub fn advance(&mut self, elapsed: Duration) -> Result<(), Box<dyn Error>> {
@@ -292,9 +385,10 @@ impl<M: Machine + ?Sized> Session<M> {
     }
 
     /// Advance to the paced target of host time `elapsed`, one chunk at a
-    /// time while the host slice lasts, then take the completed boundary's
-    /// picture. A guest error stops the session and keeps its picture; a host
-    /// failure (storage, presentation) is returned.
+    /// time while the host slice lasts. An enabled paced timeline captures
+    /// frame stops on this display and continues to the same target. Other
+    /// users keep the final completed boundary's picture. A guest error stops the session and keeps
+    /// its picture; a host failure (storage, presentation) is returned.
     pub fn advance_with_slice_clock(
         &mut self,
         elapsed: Duration,
@@ -317,17 +411,39 @@ impl<M: Machine + ?Sized> Session<M> {
         // Refresh consumer availability before devices can prune new history.
         self.capture_audio(warnings)?;
         let frame_period = self.pacing.frame_period(elapsed);
+        let dropped = self.pacing.dropped;
         let target = self.pacing.target(elapsed, self.machine.now().0);
+        if self.pacing.dropped != dropped {
+            // Old deadlines belong to discarded debt, not to the resumed stream.
+            self.timeline.reset();
+        }
+        let capture_frames = self.frame_stops
+            && self.timeline_enabled
+            && self.pacing.effective() != Speed::Unlimited;
         while self.running
             && target.is_none_or(|target| self.machine.now().0 < target)
             && self.pacing.slice_open(spent(), frame_period)
         {
             let chunk = self.pacing.chunk_target(self.machine.now().0, target);
             self.apply_media_events()?;
-            let stop = self.machine.run(RunLimit::until(Ticks(chunk)));
+            let stop = self
+                .machine
+                .run(RunLimit::until(Ticks(chunk)).with_stop_on_frame(capture_frames));
             let mut messages = Vec::new();
             self.machine.drain_messages(&mut messages);
             match stop {
+                Ok(Stop::Frame(display)) if capture_frames && display == self.display => {
+                    self.copy_picture()?;
+                    let instant = self
+                        .pacing
+                        .presentation_time(self.machine.now().0)
+                        .map(|instant| instant.saturating_add(PRESENTATION_LATENCY));
+                    if instant.is_none() {
+                        self.timeline.frames.clear();
+                    }
+                    self.queue_picture(instant);
+                    self.capture_audio(warnings)?;
+                }
                 Ok(Stop::Halted) => {
                     self.running = false;
                     self.halted = true;
@@ -366,7 +482,28 @@ impl<M: Machine + ?Sized> Session<M> {
         }
         self.pacing.observe(elapsed, self.machine.now().0);
         // Even a guest error must leave the screen at its last completed boundary.
+        let captured = self
+            .picture
+            .as_ref()
+            .map(|picture| (picture.serial, picture.width, picture.height));
         self.copy_picture()?;
+        if !capture_frames {
+            self.queue_picture(None);
+        } else if !self.running
+            && captured
+                != self
+                    .picture
+                    .as_ref()
+                    .map(|picture| (picture.serial, picture.width, picture.height))
+        {
+            // Halt, power-off and guest errors take priority over a frame stop.
+            // Only a newly completed picture needs an additional timeline entry.
+            let instant = self
+                .pacing
+                .presentation_time(self.machine.now().0)
+                .map(|instant| instant.saturating_add(PRESENTATION_LATENCY));
+            self.queue_picture(instant);
+        }
         Ok(())
     }
 
@@ -501,6 +638,7 @@ impl<M: Machine + ?Sized> Session<M> {
         self.machine.drain_messages(&mut messages);
         let _ = write_messages(&messages, diagnostics);
         reset?;
+        self.timeline.reset();
         // The reset released the pads; a key still down must press again.
         self.pad_keys.clear();
         self.halted = false;
@@ -537,6 +675,7 @@ impl<M: Machine + ?Sized> Session<M> {
         self.machine.drain_messages(&mut messages);
         let _ = write_messages(&messages, diagnostics);
         reset?;
+        self.timeline.reset();
         self.pad_keys.clear();
         if kind == ResetKind::Hard {
             self.aim.restate();
@@ -597,6 +736,8 @@ impl<M: Machine + ?Sized> Session<M> {
         self.machine.load_state(state)?;
         // A restored state may precede the first completed picture.
         self.picture = None;
+        self.shared_picture = None;
+        self.timeline.reset();
         self.audio.discard_pending();
         self.pacing.resync(elapsed, self.machine.now().0);
         self.pad_keys.clear();
@@ -611,7 +752,12 @@ impl<M: Machine + ?Sized> Session<M> {
         if !self.running {
             self.release_pointer();
         }
-        self.copy_picture()
+        self.copy_picture()?;
+        if self.timeline_enabled && self.picture.is_none() {
+            self.timeline.immediate = Some(crate::threaded::PictureUpdate::Clear);
+        }
+        self.queue_picture(None);
+        Ok(())
     }
 
     /// `Usage` unless the machine runs or waits halted and nothing ended
@@ -660,28 +806,42 @@ impl<M: Machine + ?Sized> Session<M> {
 
     pub fn occlusion_changed(&mut self, occluded: bool, elapsed: Duration) {
         if occluded {
+            if self.occluded_since.is_none() {
+                self.timeline.reset();
+            }
             self.occluded_since.get_or_insert(elapsed);
             self.next_paint = None;
         } else if self.occluded_since.take().is_some() {
-            self.pacing.resync(elapsed, self.machine.now().0);
+            self.resync(elapsed);
             self.next_paint = Some(elapsed);
         }
     }
 
     pub fn select_speed(&mut self, speed: Speed, elapsed: Duration) {
+        let before = self.pacing.selected();
         self.pacing.select(speed, elapsed, self.machine.now().0);
+        if before != speed {
+            self.timeline.reset();
+            self.queue_picture(None);
+        }
         self.audio
             .set_speed_muted(!self.pacing.effective().audio_enabled());
     }
 
     pub fn hold_fast_forward(&mut self, held: bool, elapsed: Duration) {
+        let before = self.pacing.effective();
         self.pacing.hold(held, elapsed, self.machine.now().0);
+        if before != self.pacing.effective() {
+            self.timeline.reset();
+            self.queue_picture(None);
+        }
         self.audio
             .set_speed_muted(!self.pacing.effective().audio_enabled());
     }
 
     /// Re-anchor pacing at host time `elapsed`, as after a pause.
     pub fn resync(&mut self, elapsed: Duration) {
+        self.timeline.reset();
         self.pacing.resync(elapsed, self.machine.now().0);
     }
 

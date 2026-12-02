@@ -67,6 +67,7 @@ struct Observed {
     panic_finish: bool,
     finish_attempted: bool,
     run_gate: Option<(Sender<()>, Receiver<()>)>,
+    game_pixels: Option<[u32; 12]>,
     metadata: Arc<AtomicU64>,
     audio_frames: Arc<AtomicU64>,
 }
@@ -82,6 +83,7 @@ impl Observed {
             panic_finish: false,
             finish_attempted: false,
             run_gate: None,
+            game_pixels: None,
             metadata: Arc::default(),
             audio_frames: Arc::default(),
         }
@@ -121,7 +123,14 @@ impl Machine for Observed {
         self.machine.run(limit)
     }
     fn frame(&mut self, display: DisplayId) -> Result<Frame<'_>, CoreError> {
+        let retraces = self.machine.now().0 / 6_000;
         let mut frame = self.machine.frame(display)?;
+        if let Some(pixels) = &mut self.game_pixels {
+            let game = retraces * 3 / 7;
+            pixels.fill(game as u32);
+            frame.pixels = pixels;
+            frame.serial = game + 1;
+        }
         if self.metadata.load(Ordering::SeqCst) != 0 {
             frame.aspect = (16, 9);
             frame.visible = unemu_core_api::FrameArea::new(1, 0, 2, 2);
@@ -1233,5 +1242,245 @@ fn input_sent_during_advance_is_applied_at_the_next_boundary() {
         .any(|call| matches!(call, Call::Input(_))));
     let after = harness.advance(34);
     assert!(after.warnings.contains("Pressed"));
+    harness.session.finish().result.unwrap();
+}
+
+#[test]
+fn frame_timeline_window_selects_due_pictures_and_shares_legacy_pixels() {
+    let harness = Harness::script(
+        "unemu-test-core 1\nclock 1000000\nframe 10000\npicture 16 16\nframe-stops\n",
+    );
+    let legacy = harness.advance(40).picture.replacement();
+    let pending = harness
+        .session
+        .take_picture_at(Duration::from_millis(49))
+        .unwrap();
+    assert_eq!(pending.picture, PictureUpdate::Keep);
+    assert_eq!(pending.next_due, Some(Duration::from_millis(50)));
+    let first = harness
+        .session
+        .take_picture_at(Duration::from_millis(50))
+        .unwrap();
+    assert_eq!(first.picture.replacement().serial, 2);
+    assert_eq!(first.next_due, Some(Duration::from_millis(60)));
+    let newest = harness
+        .session
+        .take_picture_at(Duration::from_millis(80))
+        .unwrap();
+    let newest_picture = newest.picture.replacement();
+    assert_eq!(newest_picture.serial, 5);
+    assert!(Arc::ptr_eq(&legacy.pixels, &newest_picture.pixels));
+    assert_eq!(newest.next_due, None);
+    assert_eq!(
+        harness
+            .session
+            .take_picture_at(Duration::from_millis(81))
+            .unwrap()
+            .picture,
+        PictureUpdate::Keep
+    );
+    // The slot cannot make the window wait, even if its producer owns the lock.
+    let _guard = lock(&harness.session.latest);
+    assert!(harness.session.take_picture_at(Duration::MAX).is_none());
+}
+
+#[test]
+fn frame_timeline_late_publication_is_due_immediately() {
+    let harness = Harness::script("unemu-test-core 1\nclock 1000000\nframe 10000\nframe-stops\n");
+    harness.advance(20);
+    let late = harness
+        .session
+        .take_picture_at(Duration::from_millis(200))
+        .unwrap();
+    assert_eq!(late.picture.replacement().serial, 3);
+    assert_eq!(late.next_due, None);
+}
+
+#[test]
+fn frame_timeline_pause_occlusion_speed_load_and_reset_invalidate_publication() {
+    let harness = Harness::script("unemu-test-core 1\nclock 1000000\nframe 10000\nframe-stops\nresets soft,hard\nsaved-state\n");
+    let saved_picture = harness.advance(20).picture.replacement();
+    let saved = harness.request(SessionCommand::SaveState).unwrap();
+    harness.command(SessionCommand::Paused(true));
+    let paused = harness
+        .session
+        .take_picture_at(Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(paused.picture, PictureUpdate::Keep);
+    assert_eq!(paused.next_due, None);
+    harness.command(SessionCommand::Occluded(true));
+    harness.command(SessionCommand::Paused(false));
+    assert_eq!(harness.snapshot().ticks, Ticks(20_000));
+    harness.command(SessionCommand::Occluded(false));
+    harness.advance(40);
+    harness.command(SessionCommand::Speed(Speed::Unlimited));
+    let fast = harness
+        .session
+        .take_picture_at(Duration::from_millis(40))
+        .unwrap();
+    assert!(matches!(fast.picture, PictureUpdate::Replace(_)));
+    assert_eq!(fast.next_due, None);
+    harness.command(SessionCommand::Speed(Speed::Normal));
+    harness
+        .request(|reply| SessionCommand::LoadState(saved, reply))
+        .unwrap();
+    let loaded = harness
+        .session
+        .take_picture_at(Duration::from_millis(40))
+        .unwrap();
+    assert_eq!(loaded.picture.replacement().pixels, saved_picture.pixels);
+    assert_eq!(loaded.next_due, None);
+    harness.advance(60);
+    harness
+        .request(|reply| SessionCommand::Reset(ResetKind::Soft, reply))
+        .unwrap();
+    let reset = harness
+        .session
+        .take_picture_at(Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(reset.picture, PictureUpdate::Keep);
+    assert_eq!(reset.next_due, None);
+}
+
+#[test]
+fn fix_round_quadruple_seventy_hertz_keeps_changing_on_a_sixty_hertz_window() {
+    let harness =
+        Harness::script("unemu-test-core 1\nclock 420000\nframe 6000\npicture 4 3\nframe-stops\n");
+    harness.command(SessionCommand::Speed(Speed::Quadruple));
+    harness.session.take_picture_at(Duration::ZERO).unwrap();
+    let mut previous = 1;
+    for refresh in 1..=180u64 {
+        let now = Duration::from_nanos((refresh * 1_000_000_000).div_ceil(60));
+        harness.now.store(now.as_nanos() as u64, Ordering::SeqCst);
+        harness.command(SessionCommand::Snapshot(mpsc::channel().0));
+        let selected = harness.session.take_picture_at(now).unwrap();
+        if refresh > 4 {
+            let next = selected.picture.replacement().serial;
+            assert!(next > previous, "picture froze at refresh {refresh}");
+            previous = next;
+        }
+    }
+    harness.session.finish().result.unwrap();
+}
+
+fn batched_load_then_invalidate(clear: bool, one_batch: bool) {
+    let script =
+        "unemu-test-core 1\nclock 1000000\nframe 10000\npicture 4 3\nframe-stops\nsaved-state\n";
+    let mut harness = GatedHarness::new(move |warnings| {
+        let machine = if clear {
+            Box::new(ScriptedMachine::new(Rc::new(MemoryStorage::new())).without_initial_picture())
+                as Box<dyn Machine>
+        } else {
+            scripted(script)
+        };
+        Session::new(machine, DisplayId(0), warnings)
+    });
+    let saved = harness
+        .session()
+        .request(SessionCommand::SaveState)
+        .unwrap();
+    harness.step(Permit::Commands);
+    let empty = saved.recv_timeout(TIMEOUT).unwrap().unwrap();
+    harness.step(Permit::Deadline);
+    let saved = harness
+        .session()
+        .request(SessionCommand::SaveState)
+        .unwrap();
+    harness.step(Permit::Commands);
+    let pictured = saved.recv_timeout(TIMEOUT).unwrap().unwrap();
+    let original = harness
+        .session()
+        .take_update()
+        .unwrap()
+        .picture
+        .replacement();
+    harness.step(Permit::Deadline);
+    harness.session().take_picture_at(Duration::MAX).unwrap();
+    let loaded = harness
+        .session()
+        .request(|reply| SessionCommand::LoadState(if clear { empty } else { pictured }, reply))
+        .unwrap();
+    if !one_batch {
+        harness.step(Permit::Commands);
+    }
+    harness
+        .session()
+        .send(if clear {
+            SessionCommand::Speed(Speed::Double)
+        } else {
+            SessionCommand::Paused(true)
+        })
+        .unwrap();
+    harness.step(Permit::Commands);
+    loaded.recv_timeout(TIMEOUT).unwrap().unwrap();
+    let selected = harness
+        .session()
+        .take_picture_at(Duration::from_millis(40))
+        .unwrap();
+    if clear {
+        assert_eq!(selected.picture, PictureUpdate::Clear);
+    } else {
+        assert_eq!(selected.picture.replacement().pixels, original.pixels);
+    }
+    assert_eq!(selected.next_due, None);
+    harness.finish().result.unwrap();
+}
+
+#[test]
+fn fix_round_batched_load_and_pause_preserves_replace() {
+    for one_batch in [true, false] {
+        batched_load_then_invalidate(false, one_batch);
+    }
+}
+#[test]
+fn fix_round_batched_empty_load_and_speed_preserves_clear() {
+    for one_batch in [true, false] {
+        batched_load_then_invalidate(true, one_batch);
+    }
+}
+
+#[test]
+fn fix_round_seventy_hertz_retraces_with_thirty_game_pictures_on_sixty_hertz_window() {
+    let harness = Harness::new(|warnings| {
+        let mut machine = Observed::new(
+            "unemu-test-core 1\nclock 420000\nframe 6000\npicture 4 3\nframe-stops\n",
+            Arc::default(),
+        );
+        machine.game_pixels = Some([0; 12]);
+        Session::new(Box::new(machine), DisplayId(0), warnings)
+    });
+    let mut shown = 0;
+    let mut pictures = Vec::new();
+    for refresh in 1..=180u64 {
+        let now = Duration::from_nanos((refresh * 1_000_000_000).div_ceil(60));
+        harness.now.store(now.as_nanos() as u64, Ordering::SeqCst);
+        harness.command(SessionCommand::Snapshot(mpsc::channel().0));
+        let presentation = harness.session.take_picture_at(now).unwrap();
+        if let PictureUpdate::Replace(picture) = presentation.picture {
+            shown = u64::from(picture.pixels[0]);
+            assert!(picture
+                .pixels
+                .iter()
+                .all(|&pixel| u64::from(pixel) == shown));
+        }
+        let retrace = now
+            .saturating_sub(crate::presentation::PRESENTATION_LATENCY)
+            .as_nanos()
+            * 70
+            / 1_000_000_000;
+        assert_eq!(u128::from(shown), retrace * 3 / 7, "refresh {refresh}");
+        pictures.push(shown);
+    }
+    for game in 1..=85 {
+        let duration = pictures.iter().filter(|&&picture| picture == game).count();
+        assert_eq!(
+            duration, 2,
+            "every changed picture occupies two refreshes: {game}"
+        );
+    }
+    let durations: Vec<_> = (1..=12)
+        .map(|game| pictures.iter().filter(|&&picture| picture == game).count())
+        .collect();
+    assert_eq!(durations, [2; 12]);
     harness.session.finish().result.unwrap();
 }

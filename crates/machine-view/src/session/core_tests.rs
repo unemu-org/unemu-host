@@ -512,3 +512,304 @@ fn a_running_reset_releases_cached_pad_keys_so_a_fresh_press_reaches_the_core() 
         );
     }
 }
+
+fn timeline_session(clock: u64, frame: u64) -> Session {
+    let mut session = session(&format!(
+        "unemu-test-core 1\nclock {clock}\nframe {frame}\npicture 16 16\nframe-stops\nresets soft,hard\nsaved-state\n"
+    ));
+    session.enable_frame_timeline();
+    session
+}
+
+#[test]
+fn frame_timeline_captures_every_boundary_and_bounds_the_backlog() {
+    let mut session = timeline_session(1_000_000, 7_000);
+    session.advance_fully(ms(35)).unwrap();
+    let frames: Vec<_> = session.queued_pictures().collect();
+    assert_eq!(frames.len(), 5);
+    for (index, frame) in frames.iter().enumerate() {
+        let millis = (index as u64 + 1) * 7;
+        assert_eq!(frame.virtual_time, Ticks(millis * 1_000));
+        assert_eq!(frame.present_at, Some(ms(millis + 40)));
+        assert_eq!(frame.picture.serial, index as u64 + 2);
+    }
+    assert!(frames
+        .windows(2)
+        .all(|pair| pair[0].picture.pixels != pair[1].picture.pixels));
+    assert_eq!(session.machine().now(), Ticks(35_000));
+    assert_eq!(session.picture().unwrap().serial, 6);
+
+    // More than one frame in a one-millisecond chunk must stop and continue.
+    let mut fast = timeline_session(1_000_000, 100);
+    fast.advance_fully(ms(1)).unwrap();
+    let ticks: Vec<_> = fast
+        .queued_pictures()
+        .map(|frame| frame.virtual_time.0)
+        .collect();
+    assert_eq!(ticks.len(), crate::presentation::FRAME_QUEUE_CAPACITY);
+    assert_eq!(ticks[0], 100, "the next deadline survives overflow");
+    assert_eq!(ticks.last(), Some(&1_000));
+    assert!(ticks.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+fn timeline_at_display_refreshes(frame_ticks: u64) -> Vec<u64> {
+    use crate::threaded::PictureUpdate;
+    let mut session = timeline_session(420_000, frame_ticks);
+    let mut next_slice = ms(20);
+    let mut shown = 1;
+    let mut pictures = Vec::new();
+    for refresh in 1..=150u64 {
+        let now = Duration::from_nanos((refresh * 1_000_000_000).div_ceil(60));
+        while next_slice <= now {
+            session.advance_fully(next_slice).unwrap();
+            next_slice += ms(20);
+        }
+        let presentation = session.take_picture_at(now);
+        if let PictureUpdate::Replace(picture) = presentation.picture {
+            shown = picture.serial;
+        }
+        let due_ticks = crate::pacing::virtual_ticks(
+            now.saturating_sub(PRESENTATION_LATENCY),
+            Rate::new(420_000, 1),
+        ) as u64;
+        assert_eq!(shown, due_ticks / frame_ticks + 1, "refresh {refresh}");
+        assert!(presentation.next_due.is_none_or(|instant| instant > now));
+        pictures.push(shown);
+    }
+    pictures
+}
+
+#[test]
+fn frame_timeline_selects_the_newest_due_frame_at_seventy_hertz() {
+    timeline_at_display_refreshes(6_000);
+}
+
+#[test]
+fn frame_timeline_shows_thirty_hertz_pictures_for_exactly_two_refreshes() {
+    let pictures = timeline_at_display_refreshes(14_000);
+    for serial in 2..70 {
+        assert_eq!(
+            pictures.iter().filter(|&&shown| shown == serial).count(),
+            2,
+            "picture {serial}"
+        );
+    }
+}
+
+#[test]
+fn frame_timeline_shows_every_frame_with_an_interval_longer_than_a_refresh() {
+    let pictures = timeline_at_display_refreshes(8_400);
+    for serial in 2..120 {
+        assert!(pictures.contains(&serial), "picture {serial}");
+    }
+}
+
+#[test]
+fn frame_timeline_discards_waiting_frames_on_occlusion_and_reset() {
+    use crate::threaded::PictureUpdate;
+    let mut session = timeline_session(1_000_000, 10_000);
+    session.advance_fully(ms(20)).unwrap();
+    session.occlusion_changed(true, ms(20));
+    assert_eq!(session.queued_pictures().len(), 0);
+    assert_eq!(
+        session.take_picture_at(ms(1_000)).picture,
+        PictureUpdate::Keep
+    );
+    session.occlusion_changed(false, ms(1_000));
+    session.advance_fully(ms(1_020)).unwrap();
+    assert_eq!(
+        session.queued_pictures().next().unwrap().present_at,
+        Some(ms(1_050))
+    );
+    session
+        .reset(ResetKind::Soft, ms(1_020), &mut io::sink())
+        .unwrap();
+    assert_eq!(session.queued_pictures().len(), 0);
+    assert_eq!(
+        session.take_picture_at(ms(2_000)).picture,
+        PictureUpdate::Keep
+    );
+}
+
+#[test]
+fn frame_timeline_reanchors_after_discarding_catch_up_debt() {
+    use crate::threaded::PictureUpdate;
+    let mut session = timeline_session(1_000_000, 10_000);
+    session.advance_fully(ms(20)).unwrap();
+    session.advance_fully(ms(1_000)).unwrap();
+    let frames: Vec<_> = session.queued_pictures().collect();
+    assert_eq!(frames.len(), 5);
+    assert_eq!(frames[0].virtual_time, Ticks(30_000));
+    assert_eq!(frames[0].present_at, Some(ms(1_000)));
+    let presentation = session.take_picture_at(ms(1_000));
+    assert!(matches!(presentation.picture, PictureUpdate::Replace(picture) if picture.serial == 4));
+    assert_eq!(presentation.next_due, Some(ms(1_010)));
+    let debt = session.pacing.dropped;
+    session.advance_fully(ms(1_000)).unwrap();
+    assert_eq!(session.pacing.dropped, debt);
+    assert_eq!(session.queued_pictures().len(), 4);
+}
+
+#[test]
+fn frame_timeline_speed_changes_and_unlimited_publish_immediately() {
+    use crate::threaded::PictureUpdate;
+    let mut session = timeline_session(1_000_000, 10_000);
+    session.advance_fully(ms(20)).unwrap();
+    session.select_speed(Speed::Double, ms(20));
+    let current = session.take_picture_at(ms(20));
+    assert!(matches!(current.picture, PictureUpdate::Replace(picture) if picture.serial == 3));
+    assert_eq!(current.next_due, None);
+    session.advance_fully(ms(30)).unwrap();
+    let due: Vec<_> = session
+        .queued_pictures()
+        .map(|frame| frame.present_at)
+        .collect();
+    assert_eq!(due, [Some(ms(65)), Some(ms(70))]);
+    session.hold_fast_forward(true, ms(30));
+    assert_eq!(session.take_picture_at(ms(30)).next_due, None);
+    let mut calls = 0;
+    session
+        .advance_with_slice_clock(ms(40), &mut io::sink(), || {
+            calls += 1;
+            if calls < 21 {
+                Duration::ZERO
+            } else {
+                ms(100)
+            }
+        })
+        .unwrap();
+    assert_eq!(session.queued_pictures().len(), 0);
+    let serial = session.picture().unwrap().serial;
+    let current = session.take_picture_at(ms(40));
+    assert!(matches!(current.picture, PictureUpdate::Replace(picture) if picture.serial == serial));
+    assert_eq!(current.next_due, None);
+    session.hold_fast_forward(false, ms(40));
+    assert_eq!(session.pacing.effective(), Speed::Double);
+    session.select_speed(Speed::Unlimited, ms(40));
+    assert_eq!(session.take_picture_at(ms(40)).next_due, None);
+}
+
+#[test]
+fn frame_timeline_load_replaces_the_picture_and_starts_a_new_epoch() {
+    use crate::threaded::PictureUpdate;
+    let mut session = timeline_session(1_000_000, 10_000);
+    session.advance_fully(ms(20)).unwrap();
+    let mut saved = Vec::new();
+    session.save_state(&mut saved).unwrap();
+    let pixels = session.shared_picture().unwrap().pixels;
+    session.advance_fully(ms(40)).unwrap();
+    session
+        .load_state(&mut saved.as_slice(), ms(1_000))
+        .unwrap();
+    let loaded = session.take_picture_at(ms(1_000));
+    let PictureUpdate::Replace(picture) = loaded.picture else {
+        panic!("loaded picture")
+    };
+    assert_eq!(picture.serial, session.picture().unwrap().serial);
+    assert_eq!(picture.pixels, pixels);
+    assert!(
+        !Arc::ptr_eq(&picture.pixels, &pixels),
+        "loads invalidate pixel reuse"
+    );
+    assert_eq!(loaded.next_due, None);
+    session.advance_fully(ms(1_020)).unwrap();
+    assert_eq!(
+        session.queued_pictures().next().unwrap().present_at,
+        Some(ms(1_050))
+    );
+}
+
+fn assert_final_frame(event: &str) {
+    use crate::threaded::PictureUpdate;
+    for edge in [10_000, 15_000] {
+        let mut session = session(&format!(
+            "unemu-test-core 1\nclock 1000000\nframe 10000\nframe-stops\nat {edge} {event}\n"
+        ));
+        session.enable_frame_timeline();
+        session.advance_fully(ms(20)).unwrap();
+        assert!(!session.running);
+        assert_eq!(
+            session.queued_pictures().len(),
+            1,
+            "one completed picture, without duplication"
+        );
+        let selected = session.take_picture_at(ms(100));
+        let PictureUpdate::Replace(picture) = selected.picture else {
+            panic!("final picture missing: {event}")
+        };
+        assert_eq!(picture.pixels.as_ref(), session.picture().unwrap().pixels);
+        assert_eq!(
+            session.take_picture_at(ms(200)).picture,
+            PictureUpdate::Keep
+        );
+    }
+}
+
+#[test]
+fn fix_round_halt_publishes_final_frame_once() {
+    assert_final_frame("halt");
+}
+#[test]
+fn fix_round_power_off_publishes_final_frame_once() {
+    assert_final_frame("power-off");
+}
+#[test]
+fn fix_round_guest_error_publishes_final_frame_once() {
+    assert_final_frame("fail scripted failure");
+}
+
+#[test]
+fn fix_round_unlimited_copies_only_the_last_picture_in_a_slice() {
+    for held in [false, true] {
+        let mut session = timeline_session(1_000_000, 100);
+        if held {
+            session.hold_fast_forward(true, Duration::ZERO);
+        } else {
+            session.select_speed(Speed::Unlimited, Duration::ZERO);
+        }
+        let mut chunks = 0;
+        session
+            .advance_with_slice_clock(ms(20), &mut io::sink(), || {
+                chunks += 1;
+                if chunks <= 20 {
+                    Duration::ZERO
+                } else {
+                    ms(100)
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            session.picture_copies, 1,
+            "200 retraces need only the final core-to-Picture copy"
+        );
+        assert_eq!(session.shared_picture_copies, 1, "one shared publication");
+        assert_eq!(session.machine().now(), Ticks(20_000));
+    }
+}
+
+#[test]
+fn fix_round_synchronous_latest_picture_needs_no_shared_pixel_copy() {
+    for frame_stops in [false, true] {
+        let mut session = session(&format!(
+            "unemu-test-core 1\nclock 1000000\nframe 1000\npicture 4 3\n{}",
+            if frame_stops { "frame-stops\n" } else { "" }
+        ));
+        for slice in 1..=4 {
+            session.advance_fully(ms(slice * 20)).unwrap();
+        }
+        assert!(session.picture().is_some());
+        assert_eq!(
+            session.picture_copies, 4,
+            "one final picture per advance, as before the timeline"
+        );
+        assert_eq!(
+            session.shared_picture_copies, 0,
+            "Session::picture needs no Arc buffer"
+        );
+        session.take_picture_at(ms(100));
+        assert_eq!(
+            session.shared_picture_copies, 1,
+            "first timeline take opts into shared publication lazily"
+        );
+    }
+}

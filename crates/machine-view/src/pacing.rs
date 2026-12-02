@@ -189,6 +189,29 @@ impl Pacing {
         Some(self.anchor_clock.saturating_add(target))
     }
 
+    /// Map an already-produced virtual boundary through the current pacing
+    /// anchor. Discarded catch-up debt moves the presentation epoch as well.
+    pub fn presentation_time(&self, clock: u64) -> Option<Duration> {
+        let ratio = u128::from(self.effective().ratio()?);
+        let ticks =
+            u128::from(clock.saturating_sub(self.anchor_clock)).saturating_add(self.dropped);
+        let numerator = u128::from(self.rate.numerator);
+        let denominator = u128::from(self.rate.denominator);
+        // Split whole seconds before multiplying by nanoseconds so even
+        // large rational clock rates preserve their fractional part.
+        let fractional = (ticks % numerator) * denominator;
+        let seconds = (ticks / numerator)
+            .saturating_mul(denominator)
+            .saturating_add(fractional / numerator);
+        if seconds / ratio > u128::from(u64::MAX) {
+            return Some(Duration::MAX);
+        }
+        let nanos = ((seconds % ratio) * numerator + fractional % numerator) * NANOS_PER_SECOND
+            / (numerator * ratio);
+        let offset = Duration::new((seconds / ratio) as u64, nanos as u32);
+        Some(self.anchor_host.saturating_add(offset))
+    }
+
     /// Follow slower display cadences without turning a long stall into a long UI freeze.
     pub fn frame_period(&self, now: Duration) -> Duration {
         let minimum = next_frame(Duration::ZERO);
@@ -423,6 +446,36 @@ mod tests {
             virtual_ticks(Duration::from_nanos(1_290_600_000_000)),
             reference(1_290_600_000_000)
         );
+    }
+
+    #[test]
+    fn presentation_mapping_preserves_rational_rates_speed_anchors_and_debt() {
+        let mut pacing = Pacing::new(PIT);
+        assert_eq!(
+            pacing.presentation_time(13_125_000),
+            Some(Duration::from_secs(11))
+        );
+        pacing.select(Speed::Double, Duration::from_secs(2), 123);
+        assert_eq!(
+            pacing.presentation_time(123 + 13_125_000),
+            Some(Duration::from_millis(7_500))
+        );
+        pacing.hold(true, Duration::from_secs(3), 123);
+        assert_eq!(pacing.presentation_time(123), None);
+
+        let mut pacing = Pacing::new(Rate::new(1_000_000, 1));
+        pacing.target(Duration::from_secs(1), 0);
+        assert_eq!(
+            pacing.presentation_time(10_000),
+            Some(Duration::from_millis(960))
+        );
+        let huge = Pacing::new(Rate::new(u64::MAX, u64::MAX));
+        assert_eq!(
+            huge.presentation_time(u64::MAX),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        let slow = Pacing::new(Rate::new(1, u64::MAX));
+        assert_eq!(slow.presentation_time(u64::MAX), Some(Duration::MAX));
     }
 
     #[test]

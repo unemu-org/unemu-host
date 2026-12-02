@@ -6,6 +6,7 @@
 use crate::{
     pacing::{self, Speed},
     pads::PadBindings,
+    presentation::{Presentation, Timeline},
     Session,
 };
 use std::{
@@ -178,6 +179,7 @@ pub struct ThreadedSession {
     commands: CommandSender,
     latest: Arc<Mutex<Publication>>,
     worker: Option<JoinHandle<FinishReport>>,
+    epoch: Instant,
 }
 
 impl ThreadedSession {
@@ -190,7 +192,10 @@ impl ThreadedSession {
         F: FnOnce(&mut Vec<u8>) -> Result<Session, Box<dyn Error>> + Send + 'static,
         W: Fn() + Send + 'static,
     {
-        Self::spawn_with_clock(factory, wake, HostClock::new)
+        let epoch = Instant::now();
+        let mut session = Self::spawn_with_clock(factory, wake, move || HostClock(epoch))?;
+        session.epoch = epoch;
+        Ok(session)
     }
 
     fn spawn_with_clock<F, W, C, MakeClock>(
@@ -230,6 +235,7 @@ impl ThreadedSession {
                     }
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
+                    session.enable_frame_timeline();
                     let mut driver = Driver::new(clock(), &session);
                     driver.publish(&mut session, &published, &mut warnings, false, false);
                     let _ = ready.send(Ok(()));
@@ -272,6 +278,7 @@ impl ThreadedSession {
                 commands,
                 latest,
                 worker: Some(worker),
+                epoch: Instant::now(),
             }),
             result => {
                 let joined = worker.join();
@@ -309,6 +316,26 @@ impl ThreadedSession {
         match self.latest.try_lock() {
             Ok(mut latest) => latest.update.take(),
             Err(TryLockError::Poisoned(error)) => error.into_inner().update.take(),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Elapsed time in the same host epoch as picture deadlines. A host can
+    /// use this at redraw and add a deadline's remaining duration to its own
+    /// monotonic instant when scheduling a wake.
+    pub fn elapsed(&self) -> Duration {
+        self.epoch.elapsed()
+    }
+
+    /// Select the newest picture due at `now`, without waiting for the worker.
+    /// Use [`Self::elapsed`] for the host time domain. `None` means the slot
+    /// is busy: keep the current texture and retry on the next host event or
+    /// display refresh. Taking status with [`Self::take_update`] does not
+    /// consume timeline pictures; timeline hosts ignore its legacy picture.
+    pub fn take_picture_at(&self, now: Duration) -> Option<Presentation> {
+        match self.latest.try_lock() {
+            Ok(mut latest) => Some(latest.timeline.take_at(now)),
+            Err(TryLockError::Poisoned(error)) => Some(error.into_inner().timeline.take_at(now)),
             Err(TryLockError::WouldBlock) => None,
         }
     }
@@ -378,6 +405,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Publication {
     update: Option<SessionUpdate>,
     snapshot: Option<SessionSnapshot>,
+    timeline: Timeline,
 }
 
 // Motion can arrive at device rate while a core call is in progress. Coalescing
@@ -499,11 +527,6 @@ trait Clock {
 }
 
 struct HostClock(Instant);
-impl HostClock {
-    fn new() -> Self {
-        Self(Instant::now())
-    }
-}
 impl Clock for HostClock {
     fn now(&self) -> Duration {
         self.0.elapsed()
@@ -606,36 +629,20 @@ impl<C: Clock> Driver<C> {
             finished,
         );
         let picture = if picture {
-            match session.picture() {
+            match session.shared_picture() {
                 None => {
                     self.picture = None;
                     PictureUpdate::Clear
                 }
-                Some(source) => {
-                    let pixels = match &self.picture {
-                        Some(previous)
-                            if previous.serial == source.serial
-                                && previous.width == source.width
-                                && previous.height == source.height =>
-                        {
-                            previous.pixels.clone()
-                        }
-                        _ => {
-                            #[cfg(test)]
-                            {
-                                self.picture_copies += 1;
-                            }
-                            Arc::from(source.pixels.as_slice())
-                        }
-                    };
-                    let picture = PublishedPicture {
-                        width: source.width,
-                        height: source.height,
-                        pixels,
-                        aspect: source.aspect,
-                        serial: source.serial,
-                        visible: source.visible,
-                    };
+                Some(picture) => {
+                    #[cfg(test)]
+                    if self
+                        .picture
+                        .as_ref()
+                        .is_none_or(|previous| !Arc::ptr_eq(&previous.pixels, &picture.pixels))
+                    {
+                        self.picture_copies += 1;
+                    }
                     self.picture = Some(picture.clone());
                     PictureUpdate::Replace(picture)
                 }
@@ -643,10 +650,25 @@ impl<C: Clock> Driver<C> {
         } else {
             PictureUpdate::Keep
         };
+        // Move only shared handles while publishing; pixel copies happen above.
+        let frames = std::mem::take(&mut session.timeline.frames);
+        let generation = session.timeline.generation;
+        let immediate = session.timeline.immediate.take();
         let activity = session.take_slot_activity();
         let diagnostic = text(warnings);
         warnings.clear();
         let mut slot = lock(latest);
+        if slot.timeline.generation != generation {
+            slot.timeline.reset();
+            slot.timeline.generation = generation;
+        }
+        if let Some(immediate) = immediate {
+            slot.timeline.frames.clear();
+            slot.timeline.immediate = Some(immediate);
+        }
+        for frame in frames {
+            slot.timeline.push(frame);
+        }
         slot.snapshot = Some(self.snapshot.clone());
         if let Some(update) = slot.update.as_mut() {
             update.snapshot = self.snapshot.clone();
