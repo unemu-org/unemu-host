@@ -34,9 +34,9 @@ battery
 ";
 
 #[test]
-fn the_core_states_contract_0_4_and_one_platform_that_opens_scripts() {
+fn the_core_states_contract_0_7_and_one_platform_that_opens_scripts() {
     let description = CORE.description();
-    assert_eq!(description.implements, ContractVersion::new(0, 6));
+    assert_eq!(description.implements, ContractVersion::new(0, 7));
     assert!(CONTRACT.drives(description.implements));
     assert_eq!(description.platforms.len(), 1);
     let platform = &description.platforms[0];
